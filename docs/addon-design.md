@@ -129,9 +129,10 @@ Rules:
 
 **Which professions.** Only the character's own professions, from `GetProfessions()` / `GetProfessionInfo()`, matched to `Data.professions` by skill line ID. Show a profession with no vendor recipes in the data as "(no vendor recipes)", or leave it out. Skinning and Fishing will usually be in this situation.
 
-**Learned detection.** A recipe counts as learned, and is left out, if either check is true:
+**Learned detection.** A recipe counts as learned, and is left out, if any of these says so:
 1. **Scan cache.** On `TRADE_SKILL_SHOW` / `TRADE_SKILL_LIST_UPDATE`, walk the open profession's recipe IDs. Use `C_TradeSkillUI.GetAllRecipeIDs()` if it exists, otherwise `GetFilteredRecipeIDs()`; the research note explains why. Store every spell ID where `GetRecipeInfo(id).learned` is true in `RecipeTrackerCharDB.learned[spellID] = true`. Record the scan time per skill line. Refresh the window if it's open.
 2. **Live check.** `IsPlayerSpell(recipe.spell)`.
+3. **Learn signals.** Learning a recipe from an item doesn't open the profession window, so the addon also records it from `NEW_RECIPE_LEARNED`, `LEARNED_SPELL_IN_SKILL_LINE` / `LEARNED_SPELL_IN_TAB`, and the "You have learned..." system chat line (matched by link ID, else by spell name). `SPELLS_CHANGED` re-runs the live check. Any one of them is enough, since which ones Forever fires is unverified.
 - If a profession hasn't been scanned yet, its header says "open the profession window once to scan".
 
 **Tree.**
