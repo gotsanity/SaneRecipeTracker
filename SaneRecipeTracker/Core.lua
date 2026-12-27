@@ -954,6 +954,120 @@ local function QueueScan()
 end
 
 -------------------------------------------------------------------------------
+-- Learning a recipe outside the profession window
+-------------------------------------------------------------------------------
+
+-- Using a recipe item doesn't open the profession window, so the scan never sees it.
+-- Forever's docs list NEW_RECIPE_LEARNED and LEARNED_SPELL_IN_SKILL_LINE, but it runs
+-- Classic rules and may not fire them for recipe items, so the system chat line
+-- ("You have learned how to create a new item: X.") is read as well.
+
+local recipeSpells -- spell ID -> true, for every recipe in the data
+local spellsByName -- lowercased spell name -> { spell IDs }, built on first use
+
+local function GetSpellNameSafe(spellID)
+	if C_Spell and C_Spell.GetSpellName then
+		return C_Spell.GetSpellName(spellID)
+	end
+	if GetSpellInfo then
+		return (GetSpellInfo(spellID))
+	end
+	return nil
+end
+
+local function IsRecipeSpell(spellID)
+	if not recipeSpells then
+		recipeSpells = {}
+		if ns.dataOK then
+			for _, recipe in pairs(ns.Data.recipes) do
+				if type(recipe.spell) == "number" then
+					recipeSpells[recipe.spell] = true
+				end
+			end
+		end
+	end
+	return recipeSpells[spellID] == true
+end
+
+local function FindSpellsByName(name)
+	if not spellsByName then
+		spellsByName = {}
+		if ns.dataOK then
+			for _, recipe in pairs(ns.Data.recipes) do
+				local spellName = type(recipe.spell) == "number" and GetSpellNameSafe(recipe.spell)
+				if type(spellName) == "string" and spellName ~= "" then
+					local key = spellName:lower()
+					spellsByName[key] = spellsByName[key] or {}
+					table.insert(spellsByName[key], recipe.spell)
+				end
+			end
+		end
+	end
+	return spellsByName[name:lower()]
+end
+
+-- Records a learned recipe spell and refreshes. Spells that aren't recipes are ignored.
+local function MarkLearned(spellID)
+	if type(spellID) ~= "number" or not ns.db or not IsRecipeSpell(spellID) then
+		return false
+	end
+	if not ns.db.learned[spellID] then
+		ns.db.learned[spellID] = true
+		ns.RequestRefresh()
+	end
+	return true
+end
+
+-- "You have learned how to create a new item: %s." -> a Lua pattern capturing %s.
+local function ToPattern(format)
+	if type(format) ~= "string" or not format:find("%%s") then
+		return nil
+	end
+	local escaped = format:gsub("[%^%$%(%)%.%[%]%*%+%-%?]", "%%%0")
+	return "^" .. escaped:gsub("%%s", "(.+)", 1) .. "$"
+end
+
+local learnPatterns
+local function GetLearnPatterns()
+	if not learnPatterns then
+		learnPatterns = {}
+		for _, key in ipairs({ "ERR_LEARN_RECIPE_S", "ERR_LEARN_SPELL_S", "ERR_LEARN_ABILITY_S" }) do
+			local pattern = ToPattern(_G[key])
+			if pattern then
+				learnPatterns[#learnPatterns + 1] = pattern
+			end
+		end
+		if #learnPatterns == 0 then
+			learnPatterns[1] = "^You have learned how to create a new item: (.+)%.$"
+			learnPatterns[2] = "^You have learned a new spell: (.+)%.$"
+		end
+	end
+	return learnPatterns
+end
+
+local function OnSystemMessage(msg)
+	if type(msg) ~= "string" then
+		return
+	end
+	for _, pattern in ipairs(GetLearnPatterns()) do
+		local what = msg:match(pattern)
+		if what then
+			local id = tonumber(what:match("|H%a+:(%d+)"))
+			if id and MarkLearned(id) then
+				return
+			end
+			-- A plain name, or a link to something that isn't a recipe spell.
+			local name = what:match("|h%[(.-)%]|h") or what:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+			name = name:gsub("^%[(.*)%]$", "%1")
+			for _, spellID in ipairs(FindSpellsByName(name) or {}) do
+				MarkLearned(spellID)
+			end
+			return
+		end
+	end
+end
+
+-------------------------------------------------------------------------------
 -- Saved variables and events
 -------------------------------------------------------------------------------
 
@@ -1012,6 +1126,10 @@ eventFrame:SetScript("OnEvent", function(self, event, ...)
 		if not ns.db then
 			InitDB()
 		end
+		-- Version from the .toc, printed at login and /reload so you can see which build runs.
+		local getMetadata = C_AddOns and C_AddOns.GetAddOnMetadata or GetAddOnMetadata
+		local version = getMetadata and getMetadata(addonName, "Version")
+		ns.Print("version " .. tostring(version or "?") .. " loaded.")
 		ns.dataOK = ValidateData()
 		BuildIndex()
 		if ns.Pins and ns.Pins.Init then
@@ -1024,7 +1142,11 @@ eventFrame:SetScript("OnEvent", function(self, event, ...)
 		ns.ZoneUI.Init()
 		self:RegisterEvent("TRADE_SKILL_SHOW")
 		self:RegisterEvent("TRADE_SKILL_LIST_UPDATE")
-		self:RegisterEvent("NEW_RECIPE_LEARNED")
+		-- Learn events: an event this client doesn't have must not stop the rest.
+		for _, learnEvent in ipairs({ "NEW_RECIPE_LEARNED", "LEARNED_SPELL_IN_SKILL_LINE", "LEARNED_SPELL_IN_TAB",
+			"SPELLS_CHANGED", "CHAT_MSG_SYSTEM" }) do
+			pcall(self.RegisterEvent, self, learnEvent)
+		end
 		self:RegisterEvent("SKILL_LINES_CHANGED")
 		self:RegisterEvent("UPDATE_FACTION")
 		self:RegisterEvent("QUEST_TURNED_IN")
@@ -1035,15 +1157,14 @@ eventFrame:SetScript("OnEvent", function(self, event, ...)
 		end
 	elseif event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_LIST_UPDATE" then
 		QueueScan()
-	elseif event == "NEW_RECIPE_LEARNED" then
-		local recipeID = ...
-		if type(recipeID) == "number" and ns.db then
-			ns.db.learned[recipeID] = true
-		end
-		ns.RequestRefresh()
+	elseif event == "NEW_RECIPE_LEARNED" or event == "LEARNED_SPELL_IN_SKILL_LINE" or event == "LEARNED_SPELL_IN_TAB" then
+		MarkLearned((...))
+	elseif event == "CHAT_MSG_SYSTEM" then
+		OnSystemMessage((...))
 	else
-		-- SKILL_LINES_CHANGED, UPDATE_FACTION, QUEST_TURNED_IN, PLAYER_LEVEL_UP,
-		-- CALENDAR_UPDATE_EVENT_LIST
+		-- SPELLS_CHANGED (the live spell check may now say yes), SKILL_LINES_CHANGED,
+		-- UPDATE_FACTION, QUEST_TURNED_IN, PLAYER_LEVEL_UP, CALENDAR_UPDATE_EVENT_LIST
+		ns.RequestRefresh()
 		ns.RequestRefresh()
 	end
 end)
